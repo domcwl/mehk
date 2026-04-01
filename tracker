@@ -1,0 +1,441 @@
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { 
+  ChevronLeft, 
+  ChevronRight, 
+  Clock, 
+  Save,
+  RefreshCw,
+  LogOut,
+  Settings,
+  Download,
+  Upload,
+  FileSpreadsheet,
+  FileText,
+  CalendarDays,
+  Flag,
+  Sparkles,
+  Smartphone,
+  Monitor,
+  Briefcase,
+  Home,
+  Palmtree,
+  Stethoscope,
+  TrendingUp,
+  Activity,
+  PartyPopper
+} from 'lucide-react';
+
+// 外部 PDF 生成腳本
+const JSPDF_URL = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";
+const JSPDF_AUTOTABLE_URL = "https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.25/jspdf.plugin.autotable.min.js";
+
+const App = () => {
+  // --- 資料狀態 ---
+  const [currentDate, setCurrentDate] = useState(new Date());
+  const [logs, setLogs] = useState(() => {
+    const saved = localStorage.getItem('workpulse_data');
+    return saved ? JSON.parse(saved) : {};
+  });
+  
+  // --- UI 狀態 ---
+  const [showConfig, setShowConfig] = useState(false);
+  const [isMobileView, setIsMobileView] = useState(true); 
+  const [lastAction, setLastAction] = useState(null); 
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  
+  // --- Gemini API 狀態 ---
+  const [aiAnalysis, setAiAnalysis] = useState("");
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [showAiModal, setShowAiModal] = useState(false);
+  const apiKey = ""; 
+
+  const fileInputRef = useRef(null);
+
+  const STANDARD_DAILY_MINUTES = 520; 
+  
+  const HK_HOLIDAYS = [
+    "2024-01-01", "2024-12-25", 
+    "2025-01-01", "2025-04-03", "2025-04-06", "2025-05-01", "2025-10-01", "2025-12-25", 
+    "2026-01-01", "2026-02-17", "2026-02-18", "2026-02-19", "2026-04-03", "2026-04-04", 
+    "2026-04-06", "2026-04-07", "2026-05-01", "2026-05-25", "2026-06-19", "2026-07-01", 
+    "2026-09-26", "2026-10-01", "2026-10-19", "2026-12-25", "2026-12-26"
+  ];
+
+  const todayStr = useMemo(() => {
+    return new Date().toLocaleDateString('zh-HK', { 
+      year: 'numeric', 
+      month: 'long', 
+      day: 'numeric', 
+      weekday: 'long' 
+    });
+  }, []);
+
+  // --- 邏輯計算 ---
+  const timeToMinutes = (t) => {
+    if (!t) return 0;
+    const [h, m] = t.split(':').map(Number);
+    return (h || 0) * 60 + (m || 0);
+  };
+
+  const formatMins = (m) => {
+    const isNeg = m < 0;
+    const abs = Math.abs(m);
+    const hours = Math.floor(abs / 60);
+    const mins = Math.round(abs % 60);
+    return `${isNeg ? '-' : ''}${hours}h ${mins}m`;
+  };
+
+  const monthDays = useMemo(() => {
+    const year = currentDate.getFullYear();
+    const month = currentDate.getMonth();
+    const lastDay = new Date(year, month + 1, 0).getDate();
+    const days = [];
+    for (let i = 1; i <= lastDay; i++) {
+      const dStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(i).padStart(2, '0')}`;
+      const d = new Date(year, month, i);
+      const isPH = HK_HOLIDAYS.includes(dStr);
+      const isWE = d.getDay() === 0 || d.getDay() === 6;
+      
+      const defaultMode = isPH ? 'Holiday' : (isWE ? 'Holiday' : 'Office');
+      const log = logs[dStr] || { mode: defaultMode, clockIn: '', clockOut: '' };
+      const mode = log.mode || defaultMode;
+      const name = d.toLocaleDateString('en-US', { weekday: 'short' }); 
+      
+      let worked = 0, ot = 0;
+      if (['WFH', 'AL', 'SL', 'Out of Office', 'Trip'].includes(mode)) { 
+        worked = STANDARD_DAILY_MINUTES; 
+        ot = 0; 
+      }
+      else if (mode === 'Holiday') { 
+        worked = 0; 
+        ot = 0; 
+      }
+      else if (log.clockIn && log.clockOut) {
+        worked = Math.max(0, timeToMinutes(log.clockOut) - timeToMinutes(log.clockIn));
+        const isRequiredDay = !isPH && !isWE;
+        ot = isRequiredDay ? worked - STANDARD_DAILY_MINUTES : worked;
+      }
+      days.push({ key: dStr, num: i, name, isPH, isWE, mode, log, worked, ot });
+    }
+    return days;
+  }, [currentDate, logs]);
+
+  const stats = useMemo(() => {
+    let w = 0, o = 0;
+    let counts = { Office: 0, WFH: 0, AL: 0, SL: 0, Holiday: 0, Trip: 0, PH: 0 };
+    monthDays.forEach(d => { 
+      w += d.worked; 
+      o += d.ot; 
+      if (counts[d.mode] !== undefined) counts[d.mode]++;
+      if (d.isPH) counts.PH++;
+    });
+    return { w, o, counts };
+  }, [monthDays]);
+
+  const updateLog = (key, field, val) => {
+    const newLogs = { ...logs, [key]: { ...(logs[key] || {}), [field]: val } };
+    setLogs(newLogs);
+    localStorage.setItem('workpulse_data', JSON.stringify(newLogs));
+  };
+
+  const generatePDF = async () => {
+    setIsGeneratingPdf(true);
+    const reportDate = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    try {
+      if (!window.jspdf) {
+        await loadScript(JSPDF_URL);
+        await loadScript(JSPDF_AUTOTABLE_URL);
+      }
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF();
+      
+      const monthLabel = currentDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+      const monthAbbr = currentDate.toLocaleDateString('en-US', { month: 'short' });
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(24);
+      doc.setTextColor(79, 70, 229); 
+      doc.text("WorkPulse HK", 14, 20);
+      
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(10);
+      doc.setTextColor(100);
+      doc.text(`Report Date: ${reportDate}`, 14, 28);
+
+      doc.setFontSize(16);
+      doc.setTextColor(30);
+      doc.text(`${monthLabel} Summary`, 14, 45);
+
+      doc.autoTable({
+        startY: 50,
+        theme: 'grid',
+        headStyles: { fillColor: [241, 245, 249], textColor: [71, 85, 105], fontStyle: 'bold' },
+        body: [
+          ['Total Work', formatMins(stats.w), 'OT Balance', (stats.o >= 0 ? '+' : '') + formatMins(stats.o)],
+          ['Office', stats.counts.Office, 'WFH', stats.counts.WFH],
+          ['AL', stats.counts.AL, 'SL', stats.counts.SL]
+        ],
+        styles: { fontSize: 9, font: "helvetica" }
+      });
+
+      doc.setFontSize(14);
+      doc.text("Attendance Details", 14, doc.lastAutoTable.finalY + 15);
+
+      doc.autoTable({
+        startY: doc.lastAutoTable.finalY + 20,
+        head: [['Date', 'Day', 'Mode', 'In', 'Out', 'Worked', 'OT']],
+        body: monthDays.map(d => [
+          `${String(d.num).padStart(2, '0')}-${monthAbbr}`,
+          d.name,
+          d.mode, 
+          d.log.clockIn || '-', 
+          d.log.clockOut || '-', 
+          formatMins(d.worked), 
+          (d.ot > 0 ? '+' : '') + formatMins(d.ot)
+        ]),
+        headStyles: { fillColor: [79, 70, 229] },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+        styles: { fontSize: 8, font: "helvetica" },
+        columnStyles: {
+          0: { cellWidth: 22 },
+          1: { cellWidth: 15 },
+          2: { cellWidth: 25 },
+        }
+      });
+
+      doc.save(`WorkPulse_Report_${monthLabel.replace(' ', '_')}.pdf`);
+      setLastAction('PDF 已下載');
+    } catch (e) { 
+      console.error(e);
+      setLastAction('PDF Error'); 
+    }
+    finally { setIsGeneratingPdf(false); setTimeout(() => setLastAction(null), 3000); }
+  };
+
+  const exportCSV = () => {
+    const headers = ["Date", "Day", "Mode", "ClockIn", "ClockOut", "WorkedTime", "Overtime"];
+    const dataRows = monthDays.map(d => [d.key, d.name, d.mode, d.log.clockIn || "-", d.log.clockOut || "-", formatMins(d.worked), formatMins(d.ot)]);
+    const csvContent = [headers, ...dataRows].map(e => e.join(",")).join("\n");
+    const blob = new Blob(["\ufeff" + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `WorkPulse_${currentDate.getFullYear()}_${currentDate.getMonth()+1}.csv`;
+    link.click();
+  };
+
+  const exportJSON = () => {
+    const data = JSON.stringify(logs, null, 2);
+    const blob = new Blob([data], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `workpulse_backup.json`;
+    a.click();
+  };
+
+  const handleImport = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const importedData = JSON.parse(ev.target.result);
+        setLogs({ ...logs, ...importedData });
+        localStorage.setItem('workpulse_data', JSON.stringify({ ...logs, ...importedData }));
+        setLastAction(`成功匯入資料`);
+      } catch (err) { setLastAction('檔案解析失敗'); }
+      setTimeout(() => setLastAction(null), 3000);
+    };
+    reader.readAsText(file);
+  };
+
+  const loadScript = (url) => new Promise((resolve) => {
+    const script = document.createElement("script");
+    script.src = url;
+    script.onload = resolve;
+    document.head.appendChild(script);
+  });
+
+  const analyzeWorkPattern = async () => {
+    setIsAnalyzing(true);
+    setShowAiModal(true);
+    const prompt = `分析此工作數據：總工時 ${formatMins(stats.w)}, OT ${formatMins(stats.o)}。請給予簡短建議。`;
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+      });
+      const result = await response.json();
+      setAiAnalysis(result.candidates?.[0]?.content?.parts?.[0]?.text || "無法生成分析。");
+    } catch (e) { setAiAnalysis("AI 連接失敗。"); } finally { setIsAnalyzing(false); }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans pb-32">
+      <header className="sticky top-0 z-40 bg-white/80 backdrop-blur-md border-b border-slate-200 px-6 py-4 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className="bg-indigo-600 p-2 rounded-xl text-white shadow-lg"><Clock size={24} /></div>
+          <h1 className="text-xl font-black tracking-tight">WorkPulse</h1>
+        </div>
+        <div className="flex items-center gap-2">
+          <button onClick={() => setIsMobileView(!isMobileView)} className="p-2 text-slate-400 hover:text-indigo-600">{isMobileView ? <Monitor size={20} /> : <Smartphone size={20} />}</button>
+          <button onClick={() => setShowConfig(true)} className="p-2 text-slate-400 hover:text-indigo-600"><Settings size={22} /></button>
+        </div>
+      </header>
+
+      <main className={`mx-auto px-4 py-6 space-y-6 transition-all duration-500 ${isMobileView ? 'max-w-2xl' : 'max-w-7xl'}`}>
+        
+        {/* --- Hero Section & Main Summary --- */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-2 bg-slate-900 rounded-[2.5rem] p-8 text-white shadow-xl relative overflow-hidden flex flex-col justify-between">
+            <div className="relative z-10 space-y-8">
+              <div className="flex items-center gap-3 bg-white/5 border border-white/10 w-fit px-4 py-2 rounded-2xl">
+                <CalendarDays size={14} className="text-indigo-400" />
+                <span className="text-[10px] font-black uppercase tracking-widest text-indigo-200">{todayStr}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <p className="text-[10px] font-black text-indigo-300 uppercase tracking-widest mb-1">本月加班結餘</p>
+                  <h2 className={`text-3xl md:text-4xl font-black tracking-tighter ${stats.o >= 0 ? 'text-green-400' : 'text-rose-400'}`}>
+                    {stats.o > 0 ? '+' : ''}{formatMins(stats.o)}
+                  </h2>
+                </div>
+                <div>
+                  <p className="text-[10px] font-black text-indigo-300 uppercase tracking-widest mb-1">總累積工時</p>
+                  <h2 className="text-3xl md:text-4xl font-black tracking-tighter text-white">
+                    {formatMins(stats.w)}
+                  </h2>
+                </div>
+              </div>
+            </div>
+            <button onClick={analyzeWorkPattern} className="mt-8 relative z-10 bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 px-6 py-4 rounded-2xl text-[10px] font-black uppercase tracking-widest flex items-center gap-3 w-fit transition-colors hover:bg-indigo-500/30">
+              <Sparkles size={16} /> AI 效率分析
+            </button>
+          </div>
+
+          {/* --- Summary Counts Widgets --- */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 gap-3">
+            <div className="bg-white p-4 rounded-[2rem] border border-slate-200 flex flex-col items-center justify-center text-center shadow-sm">
+              <div className="p-2.5 bg-blue-50 text-blue-600 rounded-2xl mb-2"><Briefcase size={18}/></div>
+              <span className="text-lg font-black text-slate-800">{stats.counts.Office}</span>
+              <span className="text-[8px] font-black uppercase text-slate-400 tracking-wider">Office</span>
+            </div>
+            <div className="bg-white p-4 rounded-[2rem] border border-slate-200 flex flex-col items-center justify-center text-center shadow-sm">
+              <div className="p-2.5 bg-purple-50 text-purple-600 rounded-2xl mb-2"><Home size={18}/></div>
+              <span className="text-lg font-black text-slate-800">{stats.counts.WFH}</span>
+              <span className="text-[8px] font-black uppercase text-slate-400 tracking-wider">WFH</span>
+            </div>
+            <div className="bg-white p-4 rounded-[2rem] border border-slate-200 flex flex-col items-center justify-center text-center shadow-sm">
+              <div className="p-2.5 bg-emerald-50 text-emerald-600 rounded-2xl mb-2"><Palmtree size={18}/></div>
+              <span className="text-lg font-black text-slate-800">{stats.counts.AL}</span>
+              <span className="text-[8px] font-black uppercase text-slate-400 tracking-wider">AL</span>
+            </div>
+            <div className="bg-white p-4 rounded-[2rem] border border-slate-200 flex flex-col items-center justify-center text-center shadow-sm">
+              <div className="p-2.5 bg-rose-50 text-rose-600 rounded-2xl mb-2"><Stethoscope size={18}/></div>
+              <span className="text-lg font-black text-slate-800">{stats.counts.SL}</span>
+              <span className="text-[8px] font-black uppercase text-slate-400 tracking-wider">SL</span>
+            </div>
+            <div className="bg-white p-4 rounded-[2rem] border border-slate-200 flex flex-col items-center justify-center text-center shadow-sm col-span-2 sm:col-span-1 lg:col-span-2">
+              <div className="p-2.5 bg-amber-50 text-amber-600 rounded-2xl mb-2"><PartyPopper size={18}/></div>
+              <span className="text-lg font-black text-slate-800">{stats.counts.PH}</span>
+              <span className="text-[8px] font-black uppercase text-slate-400 tracking-wider">Public Holidays</span>
+            </div>
+          </div>
+        </div>
+
+        {/* --- Toolbar --- */}
+        <div className="bg-white rounded-[2rem] border border-slate-200 p-2 shadow-sm grid grid-cols-4 gap-2">
+          <button onClick={exportCSV} className="flex flex-col items-center p-4 hover:bg-slate-50 rounded-[1.5rem] transition-colors"><FileSpreadsheet size={20} className="text-emerald-600" /><span className="text-[8px] font-black uppercase text-slate-400 mt-2">CSV</span></button>
+          <button onClick={generatePDF} disabled={isGeneratingPdf} className="flex flex-col items-center p-4 hover:bg-slate-50 rounded-[1.5rem] transition-colors">{isGeneratingPdf ? <RefreshCw size={20} className="animate-spin text-rose-500" /> : <FileText size={20} className="text-rose-500" />}<span className="text-[8px] font-black uppercase text-slate-400 mt-2">PDF</span></button>
+          <button onClick={exportJSON} className="flex flex-col items-center p-4 hover:bg-slate-50 rounded-[1.5rem] transition-colors"><Download size={20} className="text-indigo-600" /><span className="text-[8px] font-black uppercase text-slate-400 mt-2">JSON</span></button>
+          <button onClick={() => fileInputRef.current.click()} className="flex flex-col items-center p-4 hover:bg-slate-50 rounded-[1.5rem] transition-colors"><Upload size={20} className="text-amber-600" /><span className="text-[8px] font-black uppercase text-slate-400 mt-2">Import</span></button>
+        </div>
+
+        {/* --- Month Selector --- */}
+        <div className="flex items-center justify-between bg-white rounded-2xl p-2 border border-slate-200">
+          <button onClick={() => setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1))} className="p-3 text-slate-400 hover:bg-slate-100 rounded-xl transition-colors"><ChevronLeft size={20}/></button>
+          <span className="text-sm font-black uppercase tracking-widest text-slate-700">{currentDate.toLocaleDateString('zh-HK', { month: 'long', year: 'numeric' })}</span>
+          <button onClick={() => setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 1))} className="p-3 text-slate-400 hover:bg-slate-100 rounded-xl transition-colors"><ChevronRight size={20}/></button>
+        </div>
+
+        {/* --- Days Grid --- */}
+        <div className={`grid gap-3 ${isMobileView ? 'grid-cols-1' : 'grid-cols-2 lg:grid-cols-3'}`}>
+          {monthDays.map((day) => {
+            // Logic: Saturday/Sunday or Public Holiday = Red Circle
+            const isRedDay = day.isPH || day.isWE;
+            return (
+              <div key={day.key} className="bg-white rounded-3xl border border-slate-200 p-4 transition-all hover:shadow-md relative overflow-hidden group">
+                {/* Only Show "Public Holiday" Tag for actual HK PH */}
+                {day.isPH && (
+                  <div className="absolute top-0 right-0 bg-rose-500 text-white text-[7px] font-black px-2.5 py-1 rounded-bl-xl uppercase tracking-[0.1em] shadow-sm">
+                    Public Holiday
+                  </div>
+                )}
+                <div className="flex items-center justify-between mb-4">
+                  <div className="flex items-center gap-3">
+                    {/* Circle is Red for both PH and Weekend (Saturday/Sunday) */}
+                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm transition-transform group-hover:scale-105 ${isRedDay ? 'bg-rose-100 text-rose-600 ring-2 ring-rose-200' : 'bg-indigo-50 text-indigo-600'}`}>
+                      {day.num}
+                    </div>
+                    <div>
+                      <div className="text-xs font-black text-slate-800">{day.name}</div>
+                      <div className="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">{day.mode}</div>
+                    </div>
+                  </div>
+                  <div className={`text-sm font-black ${day.ot >= 0 ? 'text-green-600' : 'text-rose-600'}`}>{day.ot > 0 ? '+' : ''}{formatMins(day.ot)}</div>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <select value={day.mode} onChange={(e) => updateLog(day.key, 'mode', e.target.value)} className="text-[10px] font-black p-2 rounded-xl bg-slate-50 outline-none appearance-none text-center cursor-pointer hover:bg-slate-100 transition-colors">
+                    {['Office', 'WFH', 'AL', 'SL', 'Holiday', 'Trip', 'Out of Office'].map(m => <option key={m} value={m}>{m}</option>)}
+                  </select>
+                  <input type="time" value={day.log.clockIn || ""} disabled={!['Office', 'Trip'].includes(day.mode)} onChange={(e) => updateLog(day.key, 'clockIn', e.target.value)} className="text-[10px] font-black p-2 rounded-xl bg-slate-50 outline-none text-center disabled:opacity-30" />
+                  <input type="time" value={day.log.clockOut || ""} disabled={!['Office', 'Trip'].includes(day.mode)} onChange={(e) => updateLog(day.key, 'clockOut', e.target.value)} className="text-[10px] font-black p-2 rounded-xl bg-slate-50 outline-none text-center disabled:opacity-30" />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </main>
+
+      {/* --- AI Modal --- */}
+      {showAiModal && (
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[100] flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white w-full max-w-lg rounded-[2.5rem] shadow-2xl overflow-hidden animate-in zoom-in duration-300">
+            <div className="bg-indigo-600 p-6 text-white flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <Sparkles size={20} />
+                <h3 className="font-black uppercase tracking-widest text-sm">AI 工作分析</h3>
+              </div>
+              <button onClick={() => setShowAiModal(false)} className="p-2 hover:bg-white/10 rounded-full transition-colors"><LogOut size={18} /></button>
+            </div>
+            <div className="p-8 max-h-[60vh] overflow-y-auto">
+              {isAnalyzing ? (
+                <div className="flex flex-col items-center py-12 gap-4">
+                  <RefreshCw size={32} className="text-indigo-600 animate-spin" />
+                  <p className="text-xs font-black text-slate-400 uppercase tracking-widest">正在分析數據...</p>
+                </div>
+              ) : (
+                <div className="whitespace-pre-wrap text-slate-700 text-sm leading-relaxed prose prose-indigo">{aiAnalysis}</div>
+              )}
+            </div>
+            <div className="p-6 bg-slate-50 border-t border-slate-100 flex justify-end">
+              <button onClick={() => setShowAiModal(false)} className="px-6 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold transition-transform hover:scale-105 active:scale-95">確定</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <input type="file" ref={fileInputRef} className="hidden" accept=".json" onChange={handleImport} />
+      {lastAction && (
+        <div className="fixed bottom-8 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white px-8 py-4 rounded-[2rem] text-[10px] font-black uppercase tracking-[0.2em] shadow-2xl animate-in fade-in slide-in-from-bottom-4 duration-300">
+          {lastAction}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
